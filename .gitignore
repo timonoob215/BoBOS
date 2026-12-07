@@ -1,0 +1,21 @@
+# Things that are made again by the scripts (or too big for GitHub): they stay
+# on this PC. BoBOS's base system (rootfs) goes to GitHub separately, as one
+# file in the "base" release (publish-all.sh does it, get-bob.sh gets it).
+/rootfs/
+/rootfs.img
+/home.img
+/initrd.gz
+/vmlinuz
+/boot.log
+/bobos.iso
+/build-iso/
+/update/
+/apt-repo/
+*.deb
+*.iso
+# the Raspberry Pi version: pi/build-pi.sh makes these
+/pi/build/
+/pi/boot/
+/pi/rootfs/
+/pi/sd.img
+__pycache__/

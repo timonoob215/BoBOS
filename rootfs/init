@@ -1,0 +1,146 @@
+#!/bin/busybox sh
+# /usr/bin comes after /bin: programs installed with "apt" go to /usr/bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+# /dev/pts: "pseudo-terminals", pretend terminals that programs like browse
+# use to run another program inside them
+mkdir -p /dev/pts /dev/shm
+mount -t devpts none /dev/pts
+mount -t tmpfs -o size=256m none /dev/shm    # shared memory (Firefox needs it)
+
+# BoBOS itself is on the first disk (/dev/vda, rootfs.img): the kernel
+# mounted it as "/" before starting us. /root lives on home.img, the second
+# disk (/dev/vdb), so your files are saved after power off.
+# /tmp and /run are small RAM folders for short-lived files.
+mkdir -p /tmp /run /var
+mount -t tmpfs -o size=64m none /tmp
+mount -t tmpfs -o size=16m none /run
+export HOME=/root
+mkdir -p /root
+mount /dev/vdb /root 2>/dev/null
+cd /root
+
+# Your user name and computer name (change them with: account).
+# The file has two lines like  BOBOS_USER=timo  and  BOBOS_HOST=bobos
+BOBOS_USER=root
+BOBOS_HOST=bobos
+[ -f /root/.config/bobos/system ] && . /root/.config/bobos/system
+export USER=$BOBOS_USER
+hostname "$BOBOS_HOST"
+mkdir -p /run/bobos
+echo "$BOBOS_USER" > /run/bobos/user      # myshell reads this for the prompt
+
+# Programs installed with "apt" are saved on home.img too. An "overlay" puts
+# a folder from home.img (/root/.bobos-apt/usr) on top of /usr: new files
+# land there, and BoBOS's own /usr files still show through underneath.
+# Same for /etc (programs' settings files).
+# (Only when /root is a real saved disk, not on the live USB stick.)
+if grep -q " /root " /proc/mounts; then
+    insmod /lib/modules/overlay.ko 2>/dev/null
+    for d in usr etc; do
+        mkdir -p /root/.bobos-apt/$d /root/.bobos-apt/work-$d
+        mount -t overlay overlay -o lowerdir=/$d,upperdir=/root/.bobos-apt/$d,workdir=/root/.bobos-apt/work-$d /$d
+    done
+fi
+
+# network: load the network card's driver, then ask for an address (in the
+# background, so starting is not slower). Type "net" to see or change it.
+insmod /lib/modules/e1000.ko 2>/dev/null
+drivers --boot                             # WiFi/Ethernet/phone drivers (see: drivers)
+ip link set lo up
+net auto >/dev/null 2>&1 &
+
+# Graphics drivers (see run.sh): the right one finds the graphics chip and
+# switches the screen to its real size, so BoBOS fills it. The others just
+# find nothing and do nothing. (Only matters on a real screen, not in run.sh.)
+for m in $(cat /lib/modules/gpu/order 2>/dev/null); do
+    insmod /lib/modules/gpu/$m.ko 2>/dev/null
+done
+[ -e /sys/class/graphics/fb0 ] && sleep 1   # let the screen switch before drawing
+
+# Mouse and touchpad (see run.sh). bobmouse (src/bobmouse.py) then shows a
+# pointer on the screen and passes clicks and the wheel to the programs.
+for m in $(cat /lib/modules/mouse/order 2>/dev/null); do
+    insmod /lib/modules/mouse/$m.ko 2>/dev/null
+done
+bobmouse >/dev/null 2>&1 &
+
+# Sound (see run.sh): load the sound card's drivers, then turn the volume up
+# (cards start silent). In run.sh QEMU gives BoBOS a pretend sound card that
+# plays on your Mint's speakers; on a real PC it's the computer's own.
+for m in $(cat /lib/modules/sound/order 2>/dev/null); do
+    case $m in
+        # the simple Intel sound driver (the newer "DSP" one needs big firmware)
+        snd_intel_dspcfg) insmod /lib/modules/sound/$m.ko dsp_driver=1 2>/dev/null ;;
+        *) insmod /lib/modules/sound/$m.ko 2>/dev/null ;;
+    esac
+done
+# The card shows up a little later (it first looks at its sound chips), so
+# in the background: wait for it (up to a minute), then turn the volume up.
+if command -v amixer >/dev/null && [ -s /lib/modules/sound/order ]; then
+    ( n=0
+      while [ ! -e /dev/snd/controlC0 ] && [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done
+      sleep 1
+      for c in Master Speaker Headphone PCM Front; do
+          amixer -q sset "$c" 85% unmute 2>/dev/null
+      done
+      # the laptop's volume keys (like Fn+F2 / Fn+F3 on Dells): see src/volume.py
+      exec volume --keys >/dev/null 2>&1 ) &
+fi
+
+font --boot                                # your saved screen font (see: font)
+# In QEMU (run.sh) BoBOS shows up in your Mint terminal through a "serial port"
+# (console=ttyS0): make that window the size of a new Mint terminal, and tell
+# BoBOS's programs that size (see: screensize). Not on a real screen.
+if grep -q "console=ttyS" /proc/cmdline; then
+    screensize default --quiet
+fi
+
+# Scrolling back (Shift+PgUp): Linux's own screen forgets lines that scroll
+# off the top (it used to remember them, Linux 5.9 removed that). So on a real
+# screen the shell runs inside tmux, which remembers them (src/lib/tmux.conf).
+# scrollkeys makes Shift+PgUp etc. reach tmux. Not in QEMU's serial window
+# (console=ttyS0): your Mint terminal scrolls back by itself there.
+TMUX_SHELL=no
+if ! grep -q "console=ttyS" /proc/cmdline && command -v tmux >/dev/null \
+   && [ -f /usr/lib/bobos/tmux.conf ] && scrollkeys -q; then
+    TMUX_SHELL=yes
+fi
+if [ $TMUX_SHELL = no ]; then             # (with tmux, BoB's screen comes inside it)
+    clear
+    bootscreen
+    echo
+fi
+
+# "Install BoBOS on this computer" in the USB stick's boot menu: start the
+# installer right away (afterwards, or if you cancel, you get the shell)
+if grep -qw bobos.setup /proc/cmdline; then
+    setsid cttyhack bobos-install
+fi
+
+# The shell: BoBOS's copy of BoBSH (bash with BoB's prompt, "Did you mean",
+# Tab completion, sounds, your own commands from ~/src: src/lib/bobosrc).
+# bash comes from addlangs.sh; without it, my own myshell starts instead.
+if [ -x /bin/bash ] && [ -f /usr/lib/bobos/bobosrc ] && [ $TMUX_SHELL = yes ]; then
+    # tmux -u and LC_CTYPE=C.UTF-8: letters like BoB's blocks are UTF-8
+    # (tmux won't start without it; run.sh copies the C.UTF-8 locale).
+    # BOBOS_SCREEN tells font and screensize which real screen is behind
+    # tmux. If tmux can't start, plain bash.
+    setsid cttyhack sh -c 'export BOBOS_SCREEN=$(tty) LC_CTYPE=C.UTF-8
+        tmux -u -f /usr/lib/bobos/tmux.conf new-session -s bobos \
+            "clear; bootscreen; echo; exec /bin/bash --rcfile /usr/lib/bobos/bobosrc -i" ||
+        { clear; bootscreen; echo; /bin/bash --rcfile /usr/lib/bobos/bobosrc -i; }'
+elif [ -x /bin/bash ] && [ -f /usr/lib/bobos/bobosrc ]; then
+    setsid cttyhack /bin/bash --rcfile /usr/lib/bobos/bobosrc -i
+else
+    setsid cttyhack /bin/myshell
+fi
+
+echo "Shell exited, powering off..."
+cd /
+umount /usr /etc 2>/dev/null
+sync
+umount /root 2>/dev/null
+poweroff -f

@@ -1,0 +1,356 @@
+# BoBOS's shell: a copy of BoBSH (BoB's shell for Linux Mint), made for BoBOS.
+# init starts:  bash --rcfile /usr/lib/bobos/bobosrc -i
+# It's real bash: anything bash understands works here. Your own settings
+# go in ~/.bobosrc (saved on home.img).
+#
+# Same as BoBSH: coloured prompt with ✗ when a command fails, "took 12s" for
+# slow commands, "Did you mean...?" (Tab writes it), Tab completion for BoB's
+# commands, sounds, bobhelp, and your own commands built from ~/src.
+# (If bash is missing, init starts myshell instead: see src/init.)
+
+export BOBOS_SHELL=1
+export SHELL=/bin/bash
+
+# YOUR commands: put NAME.c, NAME.py or NAME.sh in ~/src (/root/src, saved on
+# home.img) and they become commands in ~/.local/share/bobos/bin, first in
+# the PATH. Like BoBSH, it happens by itself: save, press Enter, done.
+export BOBOS_SRC="${BOBOS_SRC:-$HOME/src}"
+export BOBOS_BIN="$HOME/.local/share/bobos/bin"
+# make ~/src the first time, with a note inside saying what it's for
+if [ ! -d "$BOBOS_SRC" ]; then
+    mkdir -p "$BOBOS_SRC" 2>/dev/null && cat > "$BOBOS_SRC/README.txt" <<'EOF2'
+Your own commands live here.
+
+Put a file here and its name becomes a command (press Enter once):
+  hello.c   -> the command "hello"  (C, compiled with tcc)
+  hello.py  -> the command "hello"  (Python)
+  hello.sh  -> the command "hello"  (bash)
+
+Try:  edit ~/src/hello.py   write  print("Hi from my own command!")
+      save (Ctrl+O), leave (Ctrl+X), then type  hello
+Delete the file and the command goes away too.
+EOF2
+fi
+case ":$PATH:" in
+    *:"$BOBOS_BIN":*) ;;
+    *) export PATH="$BOBOS_BIN:$PATH" ;;
+esac
+
+# bobos-build: turn ~/src into commands (BoBSH's bobsh-build, as a function).
+#   NAME.c  -> compiled with tcc (or gcc)   NAME.py -> python3   NAME.sh -> bash
+#   bobos-build --all   = make them all again
+bobos-build() {
+    local src="$BOBOS_SRC" bin="$BOBOS_BIN" f file name ext out first other all=0 ok=0 cc
+    local -a made=()
+    mkdir -p "$bin" || return 1
+    [ -d "$src" ] || { echo "bobos-build: no src folder ($src). Make it: mkdir ~/src"; return 1; }
+    [ "$1" = "--all" ] && all=1
+    cc=$(command -v tcc || command -v gcc || command -v cc)
+    for f in "$src"/*; do
+        [ -f "$f" ] || continue
+        file=${f##*/}
+        name=${file%.*}
+        ext=${file##*.}
+        [ "$file" = "$name" ] && continue                # no ending (like README): not ours
+        case "$ext" in c|py|sh) ;; *) continue ;; esac
+        out="$bin/$name"
+        made+=("$name")
+        # only when the file is newer than the command (or --all)
+        if [ $all = 0 ] && [ -e "$out" ] && [ ! "$f" -nt "$out" ]; then continue; fi
+        case "$ext" in
+            c)
+                if [ -z "$cc" ]; then
+                    echo -e "\033[1;31m✗\033[0m no C compiler for $file (run addlangs.sh on your Mint)"
+                    ok=1; continue
+                fi
+                # compile to a temporary file first: if there's a mistake, the
+                # old command keeps working and you see the compiler's message
+                if "$cc" -Wall -o "$out.new" "$f" -lm; then
+                    mv "$out.new" "$out"
+                    echo -e "\033[1;32m■\033[0m made command \033[1m$name\033[0m from $file"
+                else
+                    rm -f "$out.new"
+                    echo -e "\033[1;31m✗\033[0m $file has errors (above); \033[1m$name\033[0m not updated"
+                    ok=1
+                fi ;;
+            py|sh)
+                # a script runs by itself if its first line says which program
+                # runs it (the "shebang"); we add one if you didn't write it
+                first=$(head -c 2 "$f")
+                {
+                    if [ "$first" != "#!" ]; then
+                        [ "$ext" = py ] && echo "#!/bin/python3" || echo "#!/bin/bash"
+                    fi
+                    cat "$f"
+                } > "$out.new"
+                chmod 755 "$out.new"
+                mv "$out.new" "$out"
+                echo -e "\033[1;32m■\033[0m made command \033[1m$name\033[0m from $file" ;;
+        esac
+        # tell if the name hides one of BoBOS's commands
+        other=$(PATH="${PATH//$bin:/}" command -v "$name" 2>/dev/null)
+        if [ -n "$other" ] && [ "$other" != "$out" ]; then
+            echo "  (note: $name also exists as $other; yours wins)"
+        fi
+    done
+    # remove commands whose file is gone
+    if [ -f "$bin/.made-from-src" ]; then
+        local old n keep
+        while read -r old; do
+            [ -n "$old" ] || continue
+            keep=0
+            for n in "${made[@]}"; do [ "$n" = "$old" ] && keep=1; done
+            if [ $keep = 0 ] && [ -e "$bin/$old" ]; then
+                rm -f "$bin/$old"
+                echo -e "\033[1;33m-\033[0m removed command \033[1m$old\033[0m (its file is gone)"
+            fi
+        done < "$bin/.made-from-src"
+    fi
+    printf '%s\n' "${made[@]}" > "$bin/.made-from-src"
+    __bobos_src_names > "$bin/.last-build"
+    hash -r                                              # find new commands
+    return $ok
+}
+__bobos_src_names() {                                    # the file names in ~/src, in one line
+    local f names=""
+    for f in "$BOBOS_SRC"/*.c "$BOBOS_SRC"/*.py "$BOBOS_SRC"/*.sh; do
+        [ -e "$f" ] && names+="${f##*/} "
+    done
+    printf '%s' "$names"
+}
+
+# The prompt, in colors:
+#   green  ■ user@computer     blue  the folder (~ = your home)
+#   red    ✗ 1   in front, when the last command failed (its exit code)
+# \[ and \] tell bash "these are colors, they take no space", so the
+# cursor stays in the right place when you edit a long line.
+# Before each prompt bash runs PROMPT_COMMAND: we remember how the last
+# command ended (it must be first: any command changes $?), and rebuild
+# your commands if a file in ~/src changed.
+__bobos_prompt() {
+    __bobos_code=$?
+    # your user name (everything runs as root; "account" changes the name)
+    [ -f /run/bobos/user ] && __bobos_user=$(</run/bobos/user)
+    [ -d "$BOBOS_SRC" ] || return
+    local stamp="$BOBOS_BIN/.last-build"
+    if [ ! -e "$stamp" ] || [ "$(__bobos_src_names)" != "$(<"$stamp")" ] ||
+        [ -n "$(find "$BOBOS_SRC" -maxdepth 1 -newer "$stamp" 2>/dev/null | head -1)" ]; then
+        bobos-build
+    fi
+}
+# How long did the last command take? bash runs the DEBUG "trap" before
+# every command: the first one after a prompt notes the time (SECONDS =
+# seconds since the shell started). The prompt then works out how long it was.
+# __bobos_ran: 1 when you really ran something (not just pressed Enter),
+# so the sounds below don't play again for an old error.
+__bobos_t0=
+__bobos_ran=
+trap '[ -z "$__bobos_t0" ] && __bobos_t0=$SECONDS; [[ $BASH_COMMAND == __bobos_* ]] || __bobos_ran=1' DEBUG
+__bobos_timer_end() { __bobos_t0=; __bobos_ran=; }
+__bobos_took() {
+    local code=$?                      # keep the last command's exit code for __bobos_prompt
+    __bobos_took_s=$(( SECONDS - ${__bobos_t0:-$SECONDS} ))
+    return $code
+}
+# Sounds (made by bobsound, see sound.h): a command failed, doesn't exist,
+# or took 5 seconds or more and is done. Ctrl+C (130) is quiet.
+# Turn them off with:  bobsound off
+__bobos_sound() {
+    local code=$?
+    if [ "$__bobos_ran" = 1 ] && command -v bobsound >/dev/null; then
+        case $code in
+            0)       [ "${__bobos_took_s:-0}" -ge 5 ] && bobsound done 2>/dev/null ;;
+            127)     bobsound huh 2>/dev/null ;;
+            130|148) ;;
+            *)       bobsound error 2>/dev/null ;;
+        esac
+    fi
+    return $code
+}
+# "Did you mean ...?" -> the fixed command waits here for Tab (see below)
+__bobos_suggest=
+__bobos_suggest_load() {
+    local code=$? f="/tmp/bobos-suggest-$$"
+    __bobos_suggest=
+    if [ -f "$f" ]; then __bobos_suggest=$(<"$f"); rm -f "$f"; fi
+    return $code
+}
+PROMPT_COMMAND="__bobos_took; __bobos_sound; __bobos_suggest_load; __bobos_prompt; __bobos_timer_end"
+__bobos_failed() {
+    [ "${__bobos_code:-0}" -ne 0 ] && printf '\001\033[1;31m\002\xe2\x9c\x97 %d \001\033[0m\002' "$__bobos_code"
+    if [ "${__bobos_took_s:-0}" -ge 5 ]; then             # 5 seconds or more: say how long
+        local t=$__bobos_took_s
+        if [ "$t" -ge 60 ]; then t="$((t / 60))m$((t % 60))s"; else t="${t}s"; fi
+        printf '\001\033[90m\002took %s \001\033[0m\002' "$t"
+    fi
+}
+__bobos_user=root
+PS1='$(__bobos_failed)\[\033[1;32m\]■ ${__bobos_user}@\h\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
+
+# ---------- "Did you mean...?" ----------
+# When you type a command that doesn't exist, bash runs this function.
+# BoB looks for a command with a similar name (at most 2 letters different)
+# and suggests it.
+command_not_found_handle() {
+    local cmd=$1 best="" bestd=3
+    # Every command BoBOS has (/bin: BoB's and BusyBox's), yours, and apt's.
+    # awk compares them all in one go (much faster than bash): for each name it
+    # counts how many letters you'd change to get from what you typed to it
+    # (the "Levenshtein distance"), and keeps the closest one (at most 2).
+    # (everyday commands go first: when two are equally close, they win)
+    read -r best bestd < <({ printf '%s\n' ls cd cat cp mv rm mkdir grep less nano python3 clear exit \
+                                          history edit games ask net apt
+                             ls /bin "$BOBOS_BIN" /usr/bin 2>/dev/null; } |
+        awk -v w="$cmd" '
+        length($0) > length(w) + 2 || length($0) < length(w) - 2 { next }
+        {
+            a = w; b = $0; la = length(a); lb = length(b)
+            for (j = 0; j <= lb; j++) prev[j] = j
+            for (i = 1; i <= la; i++) {
+                cur[0] = i
+                for (j = 1; j <= lb; j++) {
+                    cost = (substr(a, i, 1) == substr(b, j, 1)) ? 0 : 1
+                    v = prev[j] + 1
+                    if (cur[j-1] + 1 < v) v = cur[j-1] + 1
+                    if (prev[j-1] + cost < v) v = prev[j-1] + cost
+                    cur[j] = v
+                }
+                for (j = 0; j <= lb; j++) prev[j] = cur[j]
+            }
+            if (prev[lb] < bestd) { bestd = prev[lb]; best = b }
+        }
+        BEGIN { bestd = 3 }
+        END { if (best != "") print best, bestd }')
+    bestd=${bestd:-3}
+    printf '\033[1;31m\xe2\x9c\x97\033[0m BoB: there is no command called \033[1m%s\033[0m.\n' "$cmd" >&2
+    if [ -n "$best" ] && { [ "$bestd" -le 1 ] || [ "${#cmd}" -gt 3 ]; }; then
+        printf '  Did you mean \033[1;32m%s\033[0m?  \033[90m(press Tab to write it)\033[0m\n' "$best" >&2
+        # the whole line, fixed (with the rest of what you typed), for Tab. This
+        # function runs apart from your shell, so it leaves it in a small file;
+        # the next prompt picks it up ($$ = your shell's number).
+        local rest=""
+        [ $# -gt 1 ] && printf -v rest ' %q' "${@:2}"
+        printf '%s' "$best$rest" > "/tmp/bobos-suggest-$$" 2>/dev/null
+    else
+        printf '  Type \033[1;32mbobhelp\033[0m to see BoB'"'"'s commands, or \033[1;32mapt install %s\033[0m to look for it.\n' "$cmd" >&2
+    fi
+    return 127
+}
+
+# ---------- Tab completion for BoB's commands ----------
+# Press Tab after a command and bash shows what fits:
+__bobos_drawing_names() {               # draw / view / deldraw: your drawings
+    local f names=""
+    for f in /drawings/*.txt; do [ -e "$f" ] && f=${f##*/} && names+="${f%.txt} "; done
+    COMPREPLY=($(compgen -W "$names" -- "${COMP_WORDS[COMP_CWORD]}"))
+}
+complete -F __bobos_drawing_names draw view deldraw
+complete -W "snake catch bricks 2048 mines blocks pong tictac guess chess quest" games
+complete -W "d4 d6 d8 d10 d12 d20 d100 2d6 3d6" roll
+complete -W "setup name forget" ask
+complete -W "all on off $(bobsound --names 2>/dev/null)" bobsound
+complete -W "list next stop $(bobmusic --names 2>/dev/null)" bobmusic
+complete -W "wifi status auto test" net
+complete -W "get clean" drivers
+complete -W "update search show install remove list" apt
+complete -W "on off scan" bt
+complete -W "fit show 80x24 100x30 120x40" screensize
+
+# Tab: if the line is empty and BoB just said "Did you mean ...?", Tab writes
+# that command. Otherwise Tab completes as always. (Tab runs two things:
+# first __bobos_tab, which may fill in the line, then the normal completion.)
+__bobos_tab() {
+    if [ -z "$READLINE_LINE" ] && [ -n "$__bobos_suggest" ]; then
+        READLINE_LINE=$__bobos_suggest
+        READLINE_POINT=${#READLINE_LINE}
+        __bobos_suggest=
+    fi
+}
+if [[ $- == *i* ]]; then
+    bind -x '"\C-x\C-s": __bobos_tab' 2>/dev/null
+    bind '"\C-x\C-t": complete' 2>/dev/null
+    bind '"\t": "\C-x\C-s\C-x\C-t"' 2>/dev/null
+fi
+
+# ---------- bobhelp: all of BoB's commands ----------
+bobhelp() {
+    local g='\033[1;32m' d='\033[90m' n='\033[0m'
+    printf "${g}■ BoB's commands${n}  ${d}(plus everything bash and BusyBox can do)${n}\n\n"
+    printf "  ${g}%-12s${n} %s\n" \
+        edit      "an editor like nano, with colours and the mouse" \
+        run       "run a program: C, Python or bash (it reads the file to know which)" \
+        games     "11 games (BoB's Quest: an adventure!), vs BoB or a friend" \
+        draw      "make pixel art (view = see it, deldraw = delete it)" \
+        roll      "roll dice: roll d20, roll 3d6, or just roll" \
+        ask       "talk to BoB (an AI: set it up with 'ask setup')" \
+        askc      "BoB does tasks on the computer, asking before each command" \
+        web       "read web pages as text      browse = the best browser BoBOS has" \
+        bobweb    "BoB's real browser (Chrome) in the terminal (needs addchromium.sh)" \
+        net       "internet: see it, change it, WiFi" \
+        bt        "Bluetooth" \
+        drivers   "the drivers for this computer's network and Bluetooth" \
+        apt       "install programs from Ubuntu: apt install NAME" \
+        usage     "see what the computer is doing right now" \
+        sysinfo   "a card about this computer" \
+        bobsound  "BoB's sound effects: bobsound all, bobsound off / on" \
+        bobmusic  "music while you work: bobmusic (on/off), bobmusic list" \
+        bobvolume "how loud: sliders for all, game music, bobmusic, effects" \
+        volume  "this computer's own volume (speakers): volume, volume 50, up, down, mute" \
+        bobmouse "the mouse pointer (starts by itself): wheel or 2 fingers = scroll, drag = copy, right click = paste" \
+        screensize "window size like a new Mint terminal (80x24); fit, 100x30" \
+        account   "your name, the computer's name, the sudo password" \
+        font      "the letters' size and style on a real screen" \
+        partitions "see disks as coloured bars; make, delete, format, resize partitions" \
+        bobos-install "put BoBOS on this computer's disk (from the USB stick)" \
+        "bobos-install grub" "repair the boot menu of an installed BoBOS" \
+        bobos-update "update this installed BoBOS over WiFi (from your Mint)" \
+        myshell   "my own shell, made from scratch in C" \
+        about     "about BoBOS                 bob = BoB himself"
+    printf "\n  ${d}Your own commands: put NAME.c / NAME.py / NAME.sh in ~/src${n}\n"
+    printf "  ${d}Tab completes names, ↑ brings back old commands. exit = power off.${n}\n"
+    printf "  ${d}Shift+↑/↓ scrolls back a line, Shift+PgUp/PgDn a page (q = back to the bottom).${n}\n"
+}
+
+# A tip under BoB's start screen (init draws the screen itself)
+if [ -t 1 ] && [ -z "$BOBOS_QUIET" ]; then
+    __bobos_tips=(
+        "type bobhelp to see all of BoB's commands"
+        "press Tab after 'view ' or 'games ' to see what you can pick"
+        "games: press T in a game to talk to BoB"
+        "BoB's Quest: an adventure with BoB! games quest, or R in the menu"
+        "games: chess, pong, tic tac toe and guess also have a 2-player mode"
+        "edit: Ctrl+T runs the file you're writing"
+        "edit: hold Shift and use the arrows to select text"
+        "put NAME.py in ~/src and NAME becomes a command"
+        "usage: press K to stop a program that's stuck"
+        "roll 3d6 rolls three dice and adds them up"
+        "draw: M turns on mirror mode, great for faces"
+        "a command that takes 5 seconds or more shows 'took' in the prompt"
+        "mistyped a command? BoB suggests the right one (Tab writes it)"
+        "too noisy? bobsound off   (games: press V)"
+        "bobmusic plays calm ambient music while you work (bobmusic list)"
+        "BoB remembers your chats (ask and games); ask forget = he forgets them"
+        "games: M turns the music off and on"
+        "bobvolume: 4 sliders for how loud everything is (games menu: O)"
+        "net shows your internet; net wifi finds WiFi networks"
+    )
+    printf '\033[90m  Tip: %s\033[0m\n\n' "${__bobos_tips[RANDOM % ${#__bobos_tips[@]}]}"
+    unset __bobos_tips
+fi
+
+# Started from the USB stick (not installed)? Say how to install BoBOS.
+# (The starter system puts the stick at /mnt/usb; an installed BoBOS has
+# /etc/bobos-installed.)
+if [ -t 1 ] && [ -f /mnt/usb/bobos/rootfs.img ] && [ ! -f /etc/bobos-installed ]; then
+    printf '\033[1;33m  ■ You are running BoBOS from the USB stick: changes are lost at power off.\033[0m\n'
+    printf '\033[1;33m    To install BoBOS on this computer, type: \033[1;32mbobos-install\033[0m\n\n'
+fi
+
+# BoB says bye when you leave (exit or Ctrl+D powers BoBOS off)
+[ -t 1 ] && trap 'command -v bobmusic >/dev/null && bobmusic stop >/dev/null 2>&1; command -v bobsound >/dev/null && bobsound bye 2>/dev/null && sleep 0.4' EXIT
+
+# Your own settings (aliases, variables...)
+[ -f "$HOME/.bobosrc" ] && . "$HOME/.bobosrc"
+
+# start with a clean exit code (so the first prompt has no red ✗)
+true

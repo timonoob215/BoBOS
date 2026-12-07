@@ -1,0 +1,13 @@
+#!/bin/python3
+# modprobe - the kernel runs this when a driver needs another driver
+# (like iwlwifi asking for iwlmvm, or WiFi security asking for "crypto-ccm").
+# src/init tells the kernel to use it: /proc/sys/kernel/modprobe.
+# Usage (by the kernel):  modprobe -q -- NAME
+import sys
+
+sys.path.insert(0, "/usr/lib/bobos")
+import bobmod
+
+names = [a for a in sys.argv[1:] if not a.startswith("-")]
+ok = all(bobmod.load(n) for n in names) if names else False
+sys.exit(0 if ok else 1)
